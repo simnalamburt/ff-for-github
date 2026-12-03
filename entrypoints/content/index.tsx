@@ -11,7 +11,6 @@ import {
   OPEN_OPTIONS_PAGE,
   type ComparisonStatusRequest,
   type ComparisonStatusResponse,
-  type ComparisonStatusResult,
   type MergeComparisonRequest,
   type MergeComparisonResponse,
   type MergePullRequestRequest,
@@ -19,8 +18,8 @@ import {
   type OpenOptionsPageRequest,
   type PullRequestStatusRequest,
   type PullRequestStatusResponse,
-  type PullRequestStatusResult,
 } from "../../utils/protocol";
+import type { MergeState, StatusPresentation, StatusResult, StatusViewState } from "./shared";
 
 const ROOT_ID = "ghff-root";
 const PAGE_CACHE_TTL_MS = 30_000;
@@ -29,7 +28,6 @@ const PR_PATH_PATTERN = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/.*)?$/;
 const COMPARE_PATH_PATTERN = /^\/([^/]+)\/([^/]+)\/compare\/([^/]+)(?:\/.*)?$/;
 
 type PageKind = "pull-request" | "compare";
-type StatusResult = PullRequestStatusResult | ComparisonStatusResult;
 type RouteLocator =
   | {
       kind: "pull-request";
@@ -70,21 +68,9 @@ const pageState = {
   scheduled: false,
 };
 
-type StatusViewState =
-  | { kind: "loading" }
-  | { kind: "error"; message: string; action?: StatusPresentation["action"] }
-  | { kind: "loaded"; result: StatusResult };
-
-type MergeState = { kind: "idle" } | { kind: "submitting" } | { kind: "error"; message: string };
 type RefreshOptions = {
   bypassCache?: boolean;
   preserveState?: boolean;
-};
-type StatusPresentation = {
-  tone: "loading" | "success" | "muted" | "error";
-  title: string;
-  detail?: string;
-  action?: "merge" | "open-options";
 };
 
 class StatusFetchError extends Error {
@@ -115,10 +101,8 @@ const StatusActionButton: Component<{
     <Show when={props.action === "open-options"}>
       <button
         type="button"
-        onClick={async () => {
-          await browser.runtime.sendMessage({
-            type: OPEN_OPTIONS_PAGE,
-          } satisfies OpenOptionsPageRequest);
+        onClick={() => {
+          void openOptionsPage();
         }}
       >
         Set up GitHub token
@@ -287,6 +271,12 @@ export default defineContentScript({
     }, URL_CHECK_INTERVAL_MS);
   },
 });
+
+async function openOptionsPage() {
+  await browser.runtime.sendMessage({
+    type: OPEN_OPTIONS_PAGE,
+  } satisfies OpenOptionsPageRequest);
+}
 
 function getStatusPresentation(state: StatusViewState): StatusPresentation {
   if (state.kind === "loading") {

@@ -141,3 +141,35 @@
     }
   }
 }
+
+/* New pull request overview: merge method menu and merge button */
+
+[data-ghff-hidden] {
+  display: none !important;
+}
+
+[data-ghff-ff-selected] :is([role="menuitemradio"], [role="option"]):not(.ghff-menu-item) {
+  :is([class*="SingleSelectCheckmark"], svg.octicon-check) {
+    visibility: hidden !important;
+  }
+}
+
+.ghff-menu-item[aria-checked="true"] :is([class*="SingleSelectCheckmark"], svg.octicon-check) {
+  visibility: visible;
+}
+
+.ghff-menu-item[aria-checked="false"] :is([class*="SingleSelectCheckmark"], svg.octicon-check) {
+  visibility: hidden;
+}
+
+.ghff-menu-item[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.ghff-merge-box-message {
+  color: var(--fgColor-danger, #d1242f);
+  flex-basis: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 8px;
+}

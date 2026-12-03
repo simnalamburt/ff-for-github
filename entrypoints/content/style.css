@@ -166,6 +166,11 @@
   cursor: not-allowed;
 }
 
+/* GitHub's merge box row already spaces its children with a gap. */
+.ghff-cancel-button {
+  flex: none;
+}
+
 .ghff-merge-box-message {
   color: var(--fgColor-danger, #d1242f);
   flex-basis: 100%;

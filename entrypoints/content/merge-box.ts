@@ -18,12 +18,21 @@ const MERGE_METHOD_LABELS = new Set([
 ]);
 const PRIMARY_BUTTON_LABEL =
   /^(merge pull request|create a merge commit|squash and merge|rebase and merge|confirm (merge|squash and merge|rebase and merge)|(enable|confirm) auto-merge.*|merge when ready|bypass rules and merge.*|merge without waiting.*)$/i;
+const CONFIRM_BUTTON_LABEL =
+  /^confirm (merge|squash and merge|rebase and merge|auto-merge.*|bypass.*)$/i;
+const CONFIRM_FIELD_SELECTOR =
+  'textarea, select, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])';
+// How long to wait for GitHub's own confirmation before asking in place.
+const NATIVE_CONFIRM_TIMEOUT_MS = 800;
 const MENU_ITEM_SELECTOR = '[role="menuitemradio"], [role="menuitem"], [role="option"]';
 const MENU_SELECTOR = '[role="menu"], [role="listbox"]';
 const HEURISTIC_SCAN_INTERVAL_MS = 300;
 
 const ITEM_CLASS = "ghff-menu-item";
 const FF_BUTTON_ATTRIBUTE = "data-ghff-ff-button";
+const CANCEL_BUTTON_ATTRIBUTE = "data-ghff-cancel-button";
+const CONFIRM_BUTTON_ATTRIBUTE = "data-ghff-confirm-button";
+const CONFIRM_TEXT_ATTRIBUTE = "data-ghff-confirm-text";
 const HIDDEN_ATTRIBUTE = "data-ghff-hidden";
 const FF_SELECTED_ATTRIBUTE = "data-ghff-ff-selected";
 const MESSAGE_CLASS = "ghff-merge-box-message";
@@ -38,6 +47,22 @@ type ItemPresentation = {
   enabled: boolean;
   onSelect: "select" | "open-options" | null;
 };
+
+type NativeConfirm = {
+  confirm: HTMLElement;
+  cancel: HTMLElement | null;
+  description: HTMLElement | null;
+};
+
+// Confirming a fast-forward merge reuses GitHub's own confirmation for the
+// merge method underneath (a dialog on the overview, a panel replacing the
+// merge box on the conversation tab), with our wording and action swapped
+// in. Only when GitHub shows none does the button group ask in place.
+type ConfirmState =
+  | { kind: "none" }
+  | { kind: "requested"; timer: number }
+  | { kind: "native" }
+  | { kind: "inline" };
 
 type ButtonGroup = {
   anchor: HTMLElement;
@@ -57,6 +82,10 @@ export function createMergeBoxIntegration(options: {
   // The selection belongs to one pull request; GitHub's client-side
   // navigation can reuse the merge box DOM for the next one.
   let ffSelectedPath = "";
+  let confirm: ConfirmState = { kind: "none" };
+  // Close GitHub's confirmation once the fast-forward it started succeeds.
+  let closeNativeConfirmOnSuccess = false;
+  let group: ButtonGroup | null = null;
   let anchor: HTMLElement | null = null;
   let present = false;
   let observer: MutationObserver | null = null;
@@ -153,6 +182,9 @@ export function createMergeBoxIntegration(options: {
     ) {
       ffSelected = false;
     }
+    if (!ffSelected) {
+      setConfirm({ kind: "none" });
+    }
 
     const menu = findMergeMethodMenu();
     if (menu) {
@@ -165,7 +197,9 @@ export function createMergeBoxIntegration(options: {
     }
     if (!anchor) {
       const now = Date.now();
-      if (now - lastHeuristicScan >= HEURISTIC_SCAN_INTERVAL_MS) {
+      // While fast-forward is chosen, a missed frame shows GitHub's own
+      // button (and the sidebar card), so do not throttle then.
+      if (ffSelected || now - lastHeuristicScan >= HEURISTIC_SCAN_INTERVAL_MS) {
         lastHeuristicScan = now;
         anchor = findMergeMethodAnchor();
       } else if (trailingTimer === null) {
@@ -176,9 +210,75 @@ export function createMergeBoxIntegration(options: {
       }
     }
 
-    const group = anchor ? findButtonGroup(anchor) : null;
-    setPresent(group !== null);
-    syncPrimaryButton(group);
+    group = anchor ? findButtonGroup(anchor) : null;
+
+    const nativeConfirm =
+      confirm.kind === "requested" || confirm.kind === "native" ? findNativeConfirm() : null;
+    if (nativeConfirm) {
+      setConfirm({ kind: "native" });
+    } else if (confirm.kind === "native") {
+      // GitHub closed its confirmation (Cancel, Escape, or a re-render).
+      setConfirm({ kind: "none" });
+    }
+
+    // GitHub's conversation tab swaps the whole merge box for its
+    // confirmation panel; the merge box is still there in spirit.
+    setPresent(group !== null || confirm.kind !== "none");
+
+    const hide = new Set<HTMLElement>();
+    // Both run every time: the group stays swapped behind GitHub's dialog.
+    const confirmMessageAnchor = syncNativeConfirm(nativeConfirm, hide);
+    const groupMessageAnchor = syncPrimaryButton(ffSelected ? group : null, hide);
+    const messageAnchor = confirmMessageAnchor ?? groupMessageAnchor;
+    for (const hidden of document.querySelectorAll<HTMLElement>(`[${HIDDEN_ATTRIBUTE}]`)) {
+      if (!hide.has(hidden)) {
+        hidden.removeAttribute(HIDDEN_ATTRIBUTE);
+      }
+    }
+    for (const element of hide) {
+      toggleAttribute(element, HIDDEN_ATTRIBUTE, true);
+    }
+    syncMessage(messageAnchor);
+  }
+
+  function setConfirm(next: ConfirmState) {
+    if (confirm.kind === "requested" && next.kind !== "requested") {
+      window.clearTimeout(confirm.timer);
+    }
+    confirm = next;
+  }
+
+  function startConfirm() {
+    if (view.mergeState.kind === "submitting") {
+      return;
+    }
+    if (confirm.kind === "inline") {
+      options.onMerge();
+      return;
+    }
+    const primary = group?.primary;
+    const primaryEnabled =
+      primary instanceof HTMLButtonElement &&
+      !primary.disabled &&
+      primary.getAttribute("aria-disabled") !== "true";
+    if (!primary || !primaryEnabled) {
+      setConfirm({ kind: "inline" });
+      sync();
+      return;
+    }
+    setConfirm({
+      kind: "requested",
+      timer: window.setTimeout(() => {
+        if (confirm.kind === "requested") {
+          setConfirm({ kind: "inline" });
+          sync();
+        }
+      }, NATIVE_CONFIRM_TIMEOUT_MS),
+    });
+    // Let GitHub open the confirmation for its own method; sync() then
+    // turns it into a fast-forward one.
+    primary.click();
+    schedule();
   }
 
   function syncMenu(menu: HTMLElement, presentation: ItemPresentation) {
@@ -274,41 +374,138 @@ export function createMergeBoxIntegration(options: {
     }, 0);
   }
 
-  function syncPrimaryButton(group: ButtonGroup | null) {
-    const target = ffSelected ? group : null;
-    let ffButton = document.querySelector<HTMLButtonElement>(`[${FF_BUTTON_ATTRIBUTE}]`);
-    let message = document.querySelector<HTMLElement>(`.${MESSAGE_CLASS}`);
-
-    for (const hidden of document.querySelectorAll<HTMLElement>(`[${HIDDEN_ATTRIBUTE}]`)) {
-      if (hidden !== target?.primary) {
-        hidden.removeAttribute(HIDDEN_ATTRIBUTE);
-      }
+  // Returns the element after which a merge error belongs.
+  function syncNativeConfirm(native: NativeConfirm | null, hide: Set<HTMLElement>) {
+    let button = document.querySelector<HTMLButtonElement>(`[${CONFIRM_BUTTON_ATTRIBUTE}]`);
+    let text = document.querySelector<HTMLElement>(`[${CONFIRM_TEXT_ATTRIBUTE}]`);
+    if (!native) {
+      button?.remove();
+      text?.remove();
+      return null;
     }
 
+    hide.add(native.confirm);
+    if (!button) {
+      button = createButton(native.confirm, CONFIRM_BUTTON_ATTRIBUTE, () => {
+        if (view.mergeState.kind !== "submitting") {
+          closeNativeConfirmOnSuccess = true;
+          options.onMerge();
+        }
+      });
+    }
+    if (button.nextElementSibling !== native.confirm) {
+      native.confirm.before(button);
+    }
+    const submitting = view.mergeState.kind === "submitting";
+    setText(
+      findButtonLabelElement(button),
+      submitting ? "Fast-forwarding…" : "Confirm fast-forward merge",
+    );
+    if (button.disabled !== submitting) {
+      button.disabled = submitting;
+    }
+
+    if (native.description) {
+      hide.add(native.description);
+      if (!text) {
+        text = native.description.cloneNode(true) as HTMLElement;
+        for (const element of [text, ...text.querySelectorAll<HTMLElement>("[id]")]) {
+          element.removeAttribute("id");
+        }
+        text.removeAttribute(HIDDEN_ATTRIBUTE);
+        text.setAttribute(CONFIRM_TEXT_ATTRIBUTE, "");
+      }
+      if (native.description.nextElementSibling !== text) {
+        native.description.after(text);
+      }
+      setText(text, describeFastForward(native.description.textContent));
+
+      // A fast-forward writes no commit, so the commit message fields that
+      // merge and squash ask for do not apply.
+      const body = commonAncestor(native.description, native.confirm);
+      if (body) {
+        collectFieldBlocks(body, [native.description, text, native.confirm, button], hide);
+      }
+    } else {
+      text?.remove();
+    }
+
+    return native.cancel
+      ? (commonAncestor(native.confirm, native.cancel) ?? native.confirm)
+      : native.confirm;
+  }
+
+  function syncPrimaryButton(target: ButtonGroup | null, hide: Set<HTMLElement>) {
+    let ffButton = document.querySelector<HTMLButtonElement>(`[${FF_BUTTON_ATTRIBUTE}]`);
+    let cancelButton = document.querySelector<HTMLButtonElement>(`[${CANCEL_BUTTON_ATTRIBUTE}]`);
     if (!target) {
       ffButton?.remove();
-      message?.remove();
-      return;
+      cancelButton?.remove();
+      return null;
     }
 
-    toggleAttribute(target.primary, HIDDEN_ATTRIBUTE, true);
+    // Confirming in place swaps the whole group for Confirm and Cancel, as
+    // GitHub does, so the menu trigger goes too.
+    const inline = confirm.kind === "inline";
+    hide.add(target.primary);
+    if (inline) {
+      hide.add(target.anchor);
+    }
 
     if (!ffButton) {
-      ffButton = createFfButton(target.primary);
+      ffButton = createButton(target.primary, FF_BUTTON_ATTRIBUTE, startConfirm);
     }
     if (ffButton.nextElementSibling !== target.primary) {
       target.primary.before(ffButton);
     }
 
     const submitting = view.mergeState.kind === "submitting";
-    const label = findButtonLabelElement(ffButton);
-    setText(label, submitting ? "Fast-forwarding…" : "Fast-forward merge");
+    setText(
+      findButtonLabelElement(ffButton),
+      submitting
+        ? "Fast-forwarding…"
+        : inline
+          ? "Confirm fast-forward merge"
+          : "Fast-forward merge",
+    );
     if (ffButton.disabled !== submitting) {
       ffButton.disabled = submitting;
     }
+    // With the trigger hidden, the button ends the group and keeps its own
+    // rounded corners.
+    const radius = inline ? "var(--borderRadius-medium, 6px)" : "";
+    if (ffButton.style.borderRadius !== radius) {
+      ffButton.style.borderRadius = radius;
+    }
 
+    if (!inline) {
+      cancelButton?.remove();
+      return target.container;
+    }
+    if (!cancelButton) {
+      cancelButton = createButton(target.primary, CANCEL_BUTTON_ATTRIBUTE, () => {
+        setConfirm({ kind: "none" });
+        sync();
+        document.querySelector<HTMLElement>(`[${FF_BUTTON_ATTRIBUTE}]`)?.focus();
+      });
+      cancelButton.classList.add("ghff-cancel-button");
+      cancelButton.setAttribute("data-variant", "default");
+      cancelButton.removeAttribute("style");
+    }
+    setText(findButtonLabelElement(cancelButton), "Cancel");
+    if (cancelButton.disabled !== submitting) {
+      cancelButton.disabled = submitting;
+    }
+    if (target.container.nextElementSibling !== cancelButton) {
+      target.container.after(cancelButton);
+    }
+    return cancelButton;
+  }
+
+  function syncMessage(after: HTMLElement | null) {
+    let message = document.querySelector<HTMLElement>(`.${MESSAGE_CLASS}`);
     const errorMessage = view.mergeState.kind === "error" ? view.mergeState.message : null;
-    if (!errorMessage) {
+    if (!after || !errorMessage) {
       message?.remove();
       return;
     }
@@ -317,13 +514,17 @@ export function createMergeBoxIntegration(options: {
       message.className = MESSAGE_CLASS;
       message.setAttribute("role", "alert");
     }
-    if (target.container.nextElementSibling !== message) {
-      target.container.after(message);
+    if (after.nextElementSibling !== message) {
+      after.after(message);
     }
     setText(message, errorMessage);
   }
 
-  function createFfButton(primary: HTMLElement): HTMLButtonElement {
+  function createButton(
+    primary: HTMLElement,
+    marker: string,
+    onClick: () => void,
+  ): HTMLButtonElement {
     const source = primary instanceof HTMLButtonElement ? primary : null;
     const button =
       (source?.cloneNode(true) as HTMLButtonElement | undefined) ??
@@ -346,13 +547,11 @@ export function createMergeBoxIntegration(options: {
       button.removeAttribute(attribute);
     }
     button.type = "button";
-    button.setAttribute(FF_BUTTON_ATTRIBUTE, "");
+    button.setAttribute(marker, "");
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (view.mergeState.kind !== "submitting") {
-        options.onMerge();
-      }
+      onClick();
     });
     return button;
   }
@@ -407,9 +606,12 @@ export function createMergeBoxIntegration(options: {
         trailingTimer = null;
       }
       ffSelected = false;
+      setConfirm({ kind: "none" });
+      closeNativeConfirmOnSuccess = false;
       anchor = null;
+      group = null;
       for (const element of document.querySelectorAll(
-        `.${ITEM_CLASS}, [${FF_BUTTON_ATTRIBUTE}], .${MESSAGE_CLASS}`,
+        `.${ITEM_CLASS}, [${FF_BUTTON_ATTRIBUTE}], [${CANCEL_BUTTON_ATTRIBUTE}], [${CONFIRM_BUTTON_ATTRIBUTE}], [${CONFIRM_TEXT_ATTRIBUTE}], .${MESSAGE_CLASS}`,
       )) {
         element.remove();
       }
@@ -422,10 +624,112 @@ export function createMergeBoxIntegration(options: {
       setPresent(false);
     },
     setView(next: MergeBoxView) {
+      const wasSubmitting = view.mergeState.kind === "submitting";
       view = next;
+      if (wasSubmitting && next.mergeState.kind !== "submitting" && closeNativeConfirmOnSuccess) {
+        closeNativeConfirmOnSuccess = false;
+        if (next.mergeState.kind === "idle") {
+          // Done: close GitHub's confirmation so it cannot offer its own
+          // method's merge on the already fast-forwarded branch.
+          const native = findNativeConfirm();
+          if (native?.cancel) {
+            native.cancel.click();
+          } else if (native) {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          }
+          setConfirm({ kind: "none" });
+        }
+      }
       schedule();
     },
   };
+}
+
+function findNativeConfirm(): NativeConfirm | null {
+  for (const confirm of document.querySelectorAll<HTMLElement>("button")) {
+    if (confirm.hasAttribute(CONFIRM_BUTTON_ATTRIBUTE) || confirm.closest("#ghff-root")) {
+      continue;
+    }
+    if (!CONFIRM_BUTTON_LABEL.test(normalize(confirm.textContent))) {
+      continue;
+    }
+
+    let cancel: HTMLElement | null = null;
+    let description: HTMLElement | null = null;
+    let scope = confirm.parentElement;
+    // Stay close to the button: further out lie comments and their own
+    // Cancel buttons.
+    for (let depth = 0; scope && depth < 4; depth++, scope = scope.parentElement) {
+      cancel ??=
+        [...scope.querySelectorAll<HTMLElement>("button")].find(
+          (button) => normalize(button.textContent) === "cancel",
+        ) ?? null;
+      description ??= findConfirmDescription(scope);
+      if (cancel && description) {
+        break;
+      }
+    }
+    return { confirm, cancel, description };
+  }
+  return null;
+}
+
+// GitHub explains each confirmation in a sentence such as "This will rebase
+// your changes and merge them into main."
+function findConfirmDescription(scope: HTMLElement): HTMLElement | null {
+  for (const element of scope.querySelectorAll<HTMLElement>("p, span, div")) {
+    if (
+      element.hasAttribute(CONFIRM_TEXT_ATTRIBUTE) ||
+      element.querySelector("button") ||
+      element.closest(".markdown-body, .comment-body")
+    ) {
+      continue;
+    }
+    const text = normalize(element.textContent);
+    if (text.length > 200 || !/^this (will|pull request will)\b/.test(text)) {
+      continue;
+    }
+    const child = [...element.children].find(
+      (candidate) => normalize(candidate.textContent) === text,
+    );
+    return child instanceof HTMLElement ? (findConfirmDescription(element) ?? child) : element;
+  }
+  return null;
+}
+
+function describeFastForward(nativeDescription: string | null): string {
+  const base = (nativeDescription ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .match(/ into (.+?)\.?$/)?.[1];
+  return `This will fast-forward ${base ?? "the base branch"} to your changes, without creating any new commits.`;
+}
+
+// Hides the blocks of `container` holding form fields, descending into any
+// block that also holds something to keep.
+function collectFieldBlocks(container: Element, keep: Element[], out: Set<HTMLElement>) {
+  for (const child of container.children) {
+    if (!(child instanceof HTMLElement)) {
+      continue;
+    }
+    if (!child.matches(CONFIRM_FIELD_SELECTOR) && !child.querySelector(CONFIRM_FIELD_SELECTOR)) {
+      continue;
+    }
+    if (keep.some((element) => child.contains(element))) {
+      collectFieldBlocks(child, keep, out);
+    } else {
+      out.add(child);
+    }
+  }
+}
+
+function commonAncestor(a: Element, b: Element): HTMLElement | null {
+  for (let element = a.parentElement; element; element = element.parentElement) {
+    if (element.contains(b)) {
+      return element;
+    }
+  }
+  return null;
 }
 
 function findMergeMethodMenu(): HTMLElement | null {
@@ -478,7 +782,9 @@ function findMenuAnchor(menu: HTMLElement): HTMLElement | null {
 // followed by a menu trigger in the same group.
 function findMergeMethodAnchor(): HTMLElement | null {
   for (const button of document.querySelectorAll<HTMLElement>("button")) {
-    if (button.closest(`details, #ghff-root, [${FF_BUTTON_ATTRIBUTE}]`)) {
+    if (
+      button.closest(`details, #ghff-root, [${FF_BUTTON_ATTRIBUTE}], [${CANCEL_BUTTON_ATTRIBUTE}]`)
+    ) {
       continue;
     }
     if (!PRIMARY_BUTTON_LABEL.test(normalize(button.textContent))) {
@@ -520,7 +826,8 @@ function findButtonGroup(anchor: HTMLElement): ButtonGroup | null {
 
 function groupButtons(container: HTMLElement): HTMLElement[] {
   return [...container.querySelectorAll<HTMLElement>("button")].filter(
-    (button) => !button.hasAttribute(FF_BUTTON_ATTRIBUTE),
+    (button) =>
+      !button.hasAttribute(FF_BUTTON_ATTRIBUTE) && !button.hasAttribute(CANCEL_BUTTON_ATTRIBUTE),
   );
 }
 

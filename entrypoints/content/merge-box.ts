@@ -18,6 +18,10 @@ const MERGE_METHOD_LABELS = new Set([
 ]);
 const PRIMARY_BUTTON_LABEL =
   /^(merge pull request|create a merge commit|squash and merge|rebase and merge|confirm (merge|squash and merge|rebase and merge)|(enable|confirm) auto-merge.*|merge when ready|bypass rules and merge.*|merge without waiting.*)$/i;
+// GitHub's button waits for requirements instead of merging now. Its
+// auto-merge and merge queue only take merge, squash or rebase, so a
+// fast-forward has nothing to wait with and is not offered then.
+const DEFERRED_MERGE_LABEL = /\bauto-merge\b|\bmerge queue\b|^merge when ready$/i;
 const CONFIRM_BUTTON_LABEL =
   /^confirm (merge|squash and merge|rebase and merge|auto-merge.*|bypass.*)$/i;
 const CONFIRM_FIELD_SELECTOR =
@@ -189,7 +193,6 @@ export function createMergeBoxIntegration(options: {
     const menu = findMergeMethodMenu();
     if (menu) {
       anchor = findMenuAnchor(menu) ?? anchor;
-      syncMenu(menu, presentation);
     }
 
     if (anchor && !anchor.isConnected) {
@@ -211,6 +214,18 @@ export function createMergeBoxIntegration(options: {
     }
 
     group = anchor ? findButtonGroup(anchor) : null;
+
+    // Hidden behind our button, GitHub's own label still follows the
+    // requirements, so it tells when merging now stops being on offer.
+    const deferred =
+      group !== null && DEFERRED_MERGE_LABEL.test(normalize(group.primary.textContent));
+    if (deferred && ffSelected) {
+      ffSelected = false;
+      setConfirm({ kind: "none" });
+    }
+    if (menu) {
+      syncMenu(menu, deferred ? null : presentation);
+    }
 
     const nativeConfirm =
       confirm.kind === "requested" || confirm.kind === "native" ? findNativeConfirm() : null;
@@ -281,10 +296,14 @@ export function createMergeBoxIntegration(options: {
     schedule();
   }
 
-  function syncMenu(menu: HTMLElement, presentation: ItemPresentation) {
+  function syncMenu(menu: HTMLElement, presentation: ItemPresentation | null) {
     toggleAttribute(menu, FF_SELECTED_ATTRIBUTE, ffSelected);
 
     let item = menu.querySelector<HTMLElement>(`.${ITEM_CLASS}`);
+    if (!presentation) {
+      item?.remove();
+      return;
+    }
     if (!item) {
       const nativeItems = getNativeItems(menu);
       const template = nativeItems.at(-1);

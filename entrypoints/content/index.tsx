@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal, type Component } from "solid-js";
+import { Show, createEffect, createMemo, createRoot, createSignal, type Component } from "solid-js";
 import { render } from "solid-js/web";
 import { browser } from "wxt/browser";
 
@@ -11,7 +11,6 @@ import {
   OPEN_OPTIONS_PAGE,
   type ComparisonStatusRequest,
   type ComparisonStatusResponse,
-  type ComparisonStatusResult,
   type MergeComparisonRequest,
   type MergeComparisonResponse,
   type MergePullRequestRequest,
@@ -19,8 +18,9 @@ import {
   type OpenOptionsPageRequest,
   type PullRequestStatusRequest,
   type PullRequestStatusResponse,
-  type PullRequestStatusResult,
 } from "../../utils/protocol";
+import { createMergeBoxIntegration } from "./merge-box";
+import type { MergeState, StatusPresentation, StatusResult, StatusViewState } from "./shared";
 
 const ROOT_ID = "ghff-root";
 const PAGE_CACHE_TTL_MS = 30_000;
@@ -29,7 +29,6 @@ const PR_PATH_PATTERN = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/.*)?$/;
 const COMPARE_PATH_PATTERN = /^\/([^/]+)\/([^/]+)\/compare\/([^/]+)(?:\/.*)?$/;
 
 type PageKind = "pull-request" | "compare";
-type StatusResult = PullRequestStatusResult | ComparisonStatusResult;
 type RouteLocator =
   | {
       kind: "pull-request";
@@ -70,21 +69,9 @@ const pageState = {
   scheduled: false,
 };
 
-type StatusViewState =
-  | { kind: "loading" }
-  | { kind: "error"; message: string; action?: StatusPresentation["action"] }
-  | { kind: "loaded"; result: StatusResult };
-
-type MergeState = { kind: "idle" } | { kind: "submitting" } | { kind: "error"; message: string };
 type RefreshOptions = {
   bypassCache?: boolean;
   preserveState?: boolean;
-};
-type StatusPresentation = {
-  tone: "loading" | "success" | "muted" | "error";
-  title: string;
-  detail?: string;
-  action?: "merge" | "open-options";
 };
 
 class StatusFetchError extends Error {
@@ -115,10 +102,8 @@ const StatusActionButton: Component<{
     <Show when={props.action === "open-options"}>
       <button
         type="button"
-        onClick={async () => {
-          await browser.runtime.sendMessage({
-            type: OPEN_OPTIONS_PAGE,
-          } satisfies OpenOptionsPageRequest);
+        onClick={() => {
+          void openOptionsPage();
         }}
       >
         Set up GitHub token
@@ -191,9 +176,14 @@ const RootView: Component<{
   pageKind: () => PageKind | null;
   state: () => StatusViewState;
   mergeState: () => MergeState;
+  // When GitHub's merge box offers fast-forward merging as a merge method,
+  // the sidebar card would only repeat it.
+  mergeBoxPresent: () => boolean;
   onMerge: () => void;
 }> = (props) => (
-  <Show when={props.pageKind()}>
+  <Show
+    when={!(props.pageKind() === "pull-request" && props.mergeBoxPresent()) && props.pageKind()}
+  >
     {(currentPageKind) => (
       <Show
         when={currentPageKind() === "compare"}
@@ -232,6 +222,30 @@ export default defineContentScript({
     const [pageKind, setPageKind] = createSignal<PageKind | null>(null);
     const [state, setState] = createSignal<StatusViewState>({ kind: "loading" });
     const [mergeState, setMergeState] = createSignal<MergeState>({ kind: "idle" });
+    const [mergeBoxPresent, setMergeBoxPresent] = createSignal(false);
+
+    const mergeBox = createMergeBoxIntegration({
+      onMerge: () => {
+        void fastForwardMerge(root, setPageKind, state, setState, setMergeState);
+      },
+      onOpenOptions: () => {
+        void openOptionsPage();
+      },
+      onPresenceChange: setMergeBoxPresent,
+    });
+    createRoot(() => {
+      createEffect(() => {
+        mergeBox.setView({ state: state(), mergeState: mergeState() });
+      });
+      createEffect(() => {
+        mergeBox.setActive(pageKind() === "pull-request");
+      });
+    });
+    ctx.onInvalidated(() => mergeBox.setActive(false));
+    ctx.addEventListener(document, "click", mergeBox.documentListeners.click, { capture: true });
+    ctx.addEventListener(document, "keydown", mergeBox.documentListeners.keydown, {
+      capture: true,
+    });
 
     render(
       () => (
@@ -239,6 +253,7 @@ export default defineContentScript({
           pageKind={pageKind}
           state={state}
           mergeState={mergeState}
+          mergeBoxPresent={mergeBoxPresent}
           onMerge={() => {
             void fastForwardMerge(root, setPageKind, state, setState, setMergeState);
           }}
@@ -281,12 +296,22 @@ export default defineContentScript({
         return;
       }
 
-      if (!root.isConnected && parseCurrentRoute(location.pathname)) {
+      // Re-mount a card that GitHub's re-render removed, once its place is
+      // back; without one, the status already loaded keeps serving the merge
+      // box.
+      const locator = parseCurrentRoute(location.pathname);
+      if (!root.isConnected && locator && findMountInstruction(locator)) {
         refresh(root, setPageKind, setState, setMergeState);
       }
     }, URL_CHECK_INTERVAL_MS);
   },
 });
+
+async function openOptionsPage() {
+  await browser.runtime.sendMessage({
+    type: OPEN_OPTIONS_PAGE,
+  } satisfies OpenOptionsPageRequest);
+}
 
 function getStatusPresentation(state: StatusViewState): StatusPresentation {
   if (state.kind === "loading") {
@@ -405,15 +430,21 @@ async function refresh(
   }
 
   const mountInstruction = findMountInstruction(locator);
-  if (!mountInstruction) {
+  if (mountInstruction) {
+    stopObservingMountTarget();
+    ensureMounted(root, mountInstruction);
+  } else {
     root.remove();
     observeMountTarget(root, setPageKind, setState, setMergeState);
-    return;
+    // A pull request's merge box can offer fast-forwarding without the
+    // sidebar card, as on the overview page, so keep going and load its
+    // status; the comparison banner has nowhere else to go.
+    if (locator.kind !== "pull-request") {
+      return;
+    }
   }
 
-  stopObservingMountTarget();
   setPageKind(locator.pageKind);
-  ensureMounted(root, mountInstruction);
 
   const cached = pageState.cache.get(locator.signature);
   if (!options.bypassCache && cached && Date.now() - cached.cachedAt < PAGE_CACHE_TTL_MS) {

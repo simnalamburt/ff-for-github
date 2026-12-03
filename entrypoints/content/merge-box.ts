@@ -418,11 +418,14 @@ export function createMergeBoxIntegration(options: {
     const submitting = view.mergeState.kind === "submitting";
     setText(
       findButtonLabelElement(button),
-      submitting ? "Fast-forwarding…" : "Confirm fast-forward merge",
+      submitting
+        ? "Fast-forwarding…"
+        : fastForwardLabel(native.confirm.textContent, "Confirm fast-forward merge"),
     );
     if (button.disabled !== submitting) {
       button.disabled = submitting;
     }
+    mirrorVariant(native.confirm, button);
 
     if (native.description) {
       hide.add(native.description);
@@ -484,12 +487,13 @@ export function createMergeBoxIntegration(options: {
       submitting
         ? "Fast-forwarding…"
         : inline
-          ? "Confirm fast-forward merge"
-          : "Fast-forward merge",
+          ? `Confirm ${lowerFirst(fastForwardLabel(target.primary.textContent, "Fast-forward merge"))}`
+          : fastForwardLabel(target.primary.textContent, "Fast-forward merge"),
     );
     if (ffButton.disabled !== submitting) {
       ffButton.disabled = submitting;
     }
+    mirrorVariant(target.primary, ffButton);
     // With the trigger hidden, the button ends the group and keeps its own
     // rounded corners.
     const radius = inline ? "var(--borderRadius-medium, 6px)" : "";
@@ -717,11 +721,33 @@ function findConfirmDescription(scope: HTMLElement): HTMLElement | null {
 }
 
 function describeFastForward(nativeDescription: string | null): string {
-  const base = (nativeDescription ?? "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .match(/ into (.+?)\.?$/)?.[1];
-  return `This will fast-forward ${base ?? "the base branch"} to your changes, without creating any new commits.`;
+  const text = (nativeDescription ?? "").replace(/\s+/g, " ").trim();
+  const base = text.match(/ into (.+?)\.?$/)?.[1] ?? "the base branch";
+  const bypass = /\bbypass/i.test(text) ? "bypass rules and " : "";
+  return `This will ${bypass}fast-forward ${base} to your changes, without creating any new commits.`;
+}
+
+// GitHub names the method in parentheses when the action is something else,
+// as in "Bypass rules and merge (rebase)"; say fast-forward there instead.
+// Where the label is the method itself, use the fast-forward wording.
+function fastForwardLabel(nativeLabel: string | null, methodLabel: string): string {
+  const text = (nativeLabel ?? "").replace(/\s+/g, " ").trim();
+  const method = /\((merge|squash|rebase)\)$/i;
+  return method.test(text) ? text.replace(method, "(fast-forward)") : methodLabel;
+}
+
+function lowerFirst(text: string): string {
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+// Primer styles a button by data-variant, and GitHub switches it with the
+// state (primary when ready, default while bypassing, danger for some
+// confirmations), so our stand-in keeps up with the button it replaces.
+function mirrorVariant(source: HTMLElement, target: HTMLElement) {
+  const variant = source.getAttribute("data-variant");
+  if (variant) {
+    setAttribute(target, "data-variant", variant);
+  }
 }
 
 // Hides the blocks of `container` holding form fields, descending into any
